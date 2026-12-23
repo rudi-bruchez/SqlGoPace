@@ -38,6 +38,12 @@ linters:
       - linters:
           - prealloc
         path: _test\.go
+      # Waiting on a canceled statement discards its error on purpose: the caller
+      # already knows why it stopped. errcheck (golangci-lint 2.16) asks for
+      # "_ = <-done", which staticcheck S1005 rejects, so neither spelling passes both.
+      - linters:
+          - errcheck
+        source: '^\s*(case )?<-done:?$'
     paths:
       - third_party$
       - builtin$
