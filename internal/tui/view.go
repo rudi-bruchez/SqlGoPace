@@ -619,8 +619,8 @@ func (m Model) killDDLConfirmBody() string {
 // blocker keys appear only when a session is actually blocked, [b] only when there is
 // suspension history to review — so the footer never advertises a no-op.
 func (m Model) helpBody() string {
-	if m.mode == modeKillConfirm && m.cursor < len(m.blockers) {
-		return killConfirmBody(m.blockers[m.cursor], m.killerArmed)
+	if m.mode == modeKillConfirm {
+		return killConfirmBody(m.pendingKill, m.killerArmed)
 	}
 	if m.mode == modeKillDDLConfirm {
 		return m.killDDLConfirmBody()

@@ -418,6 +418,26 @@ preceded it. The findings below are ordered by how much they cost, not by how ha
 
 ## Follow-ups deferred from shipped work
 
+- [ ] **The console's `i` (ignore) prompt can change target while it is open.** Same defect as
+  the `x` confirmation fixed in 0.51.0: `handleCriterionKey` (`internal/tui/model.go`) reads
+  `m.blockers[m.cursor]` when the criterion is typed, so a poll in between can move it to another
+  session. *Deferred because* it kills nothing: it writes an ignore rule for the wrong session,
+  and the prompt on screen names the new one. The fix is the same, freeze the session at `i`.
+
+- [ ] **A `.heaps.yaml` advisory written into `01.to_run/` looks like a manifest.** `plan` writes
+  it beside the shrink manifest (`writeHeapAdvisorySidecar`, `cmd/sqlgopace/shrink_plan.go`) and
+  `isManifest` (`internal/run/queue.go`) accepts any `.yaml`, so the engine should claim it and
+  fail it. *Read in the code, not reproduced*: confirm with a run first. The same write is not
+  atomic, unlike `writeManifests`.
+
+- [ ] **`SECURITY.md` understates two checks.** It says `type` is checked only for being non-empty
+  and `data_compression` not at all; `dataTypeShape` and `validateDataCompression`
+  (`internal/ddl/manifest.go`) now restrict both. *Deferred because* it errs on the cautious side.
+
+- [ ] **`BlockerKiller` swallows a failed or declined KILL.** `considerLocked`
+  (`internal/run/kill.go`) drops the error, where `VictimKiller` warns in the run report.
+  *Deferred because* it retries on every poll, so a warning needs a once-per-episode guard.
+
 - [x] **Five of the eight findings of the 2026-09-17 harm review are fixed in 0.40.0**
   (`docs/specs/REVIEW-2026-09-17-harm.md`): the shipped connection string no longer trusts any
   certificate (finding 3, `config.yaml` + the scaffold twin), planned manifests are published by

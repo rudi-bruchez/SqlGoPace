@@ -23,6 +23,8 @@ SQLite history does not record either yet.
   (`ErrKillDeclined`) when the id now belongs to another login, which could end a stranger's
   transaction. `sys.dm_exec_sessions.login_time` is now read with every active-sessions poll.
   No configuration change.
+- The console's `x` confirmation keeps the session it was opened on. It used to read the list again
+  at `y`, so a refresh in between could kill a session the operator had not selected.
 
 ## [0.50.0] - 2026-11-02
 

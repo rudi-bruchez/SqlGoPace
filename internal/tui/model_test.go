@@ -867,6 +867,38 @@ func TestKillConfirmationCancels(t *testing.T) {
 	}
 }
 
+// TestKillConfirmationKeepsItsTarget: the session list is replaced on every poll, including
+// while the prompt is open. "y" must act on the session the operator pressed "x" on, with
+// the login_time seen then, so the kill's own re-check can refuse it if it has left. Reading
+// the list at "y" would hand the re-check the newcomer's login_time, which always matches.
+func TestKillConfirmationKeepsItsTarget(t *testing.T) {
+	target := tui.Blocker{SPID: 104, LoginTime: "2026-12-31T14:00:00.000", Login: "APP_USER"}
+	cases := map[string][]tui.Blocker{
+		"SPID reused":    {{SPID: 104, LoginTime: "2026-12-31T14:01:30.000", Login: "NEWCOMER"}},
+		"session gone":   {{SPID: 200, LoginTime: "2026-12-31T13:00:00.000", Login: "NEWCOMER"}},
+		"nobody left":    nil,
+		"list reordered": {{SPID: 200, Login: "NEWCOMER"}, target},
+	}
+	for name, refreshed := range cases {
+		t.Run(name, func(t *testing.T) {
+			actions := make(chan tui.Action, 4)
+			m := tui.New("op", actions)
+			m, _ = send(m, tui.BlockersMsg{Blockers: []tui.Blocker{target}})
+			m, _ = send(m, key("x"))
+			m, _ = send(m, tui.BlockersMsg{Blockers: refreshed})
+
+			if v := m.View(); !strings.Contains(v, "kill SPID 104") {
+				t.Errorf("the prompt no longer names the session it was opened on:\n%s", v)
+			}
+			_, _ = send(m, key("y"))
+			a, ok := drain(t, actions)
+			if !ok || a.Kind != tui.ActionKillBlocker || a.SPID != target.SPID || a.LoginTime != target.LoginTime {
+				t.Errorf("action = %+v ok=%t, want KillBlocker SPID %d login_time %s", a, ok, target.SPID, target.LoginTime)
+			}
+		})
+	}
+}
+
 // TestKillAndRememberIsGone: `X` wrote its rule into kill_blocking_sessions, which
 // BlockerKiller only ever matches against the session blocking *us*. A session we are
 // blocking can never be that, so the rule was inert by construction and left the

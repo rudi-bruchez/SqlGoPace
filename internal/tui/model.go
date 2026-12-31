@@ -427,6 +427,7 @@ type Model struct {
 	rosterByHost bool            // roster grouping key: false = login, true = host
 	armed        map[string]bool // roster-armed kill rules, keyed "criterion=value" (drives ✓)
 	pendingArm   rosterGroup     // the group awaiting confirmation in modeArmKillConfirm
+	pendingKill  Blocker         // the session awaiting confirmation in modeKillConfirm, as seen at "x"
 	killerArmed  bool            // whether kill_blockers is enabled in config (roster warning)
 }
 
@@ -741,6 +742,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// (kill_amplifying_maintenance) requires six conditions before killing a victim;
 		// one keystroke required none of them.
 		if len(m.blockers) > 0 {
+			m.pendingKill = m.blockers[m.cursor]
 			m.mode = modeKillConfirm
 		}
 	case "k":
@@ -768,14 +770,15 @@ func (m Model) inCriterionMode() bool { return m.mode == modeCriterion }
 
 // handleKillConfirmKey answers the "really kill this session?" prompt. Only "y"
 // confirms; every other key dismisses it, so a stray keystroke cannot kill anything.
+//
+// The target is the one frozen at "x", not the current selection: a poll can replace the
+// list while the prompt is open. If the session has left since, the login_time re-check
+// behind the kill refuses it and the console says so.
 func (m Model) handleKillConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.cursor >= len(m.blockers) { // the selection vanished while prompting
-		m.mode = modeNormal
-		return m, nil
-	}
 	if msg.String() == "y" {
-		m.emit(Action{Kind: ActionKillBlocker, SPID: m.blockers[m.cursor].SPID, LoginTime: m.blockers[m.cursor].LoginTime})
+		m.emit(Action{Kind: ActionKillBlocker, SPID: m.pendingKill.SPID, LoginTime: m.pendingKill.LoginTime})
 	}
+	m.pendingKill = Blocker{}
 	m.mode = modeNormal
 	return m, nil
 }

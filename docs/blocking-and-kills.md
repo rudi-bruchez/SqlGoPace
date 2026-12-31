@@ -152,8 +152,11 @@ is written into the running manifest for you.
 Every kill described on this page, automatic or from the console, aims at the session seen in
 a DMV snapshot, not at its number. The `login_time` read with the SPID is re-checked just
 before the `KILL`; if the session has left and SQL Server has given its id to a new login,
-nothing is killed and the run log says why (`fallback KILL declined`). A session that
-reappears under the same SPID with another `login_time` is treated as a new session.
+nothing is killed. The console and `kill_amplifying_maintenance` report the refusal
+(`fallback KILL declined`); `kill_blocking_sessions` does not, and looks again at the next
+poll. A session that reappears under the same SPID with another `login_time` is treated as a
+new session. In the console, the target is the session selected when you pressed `x`, even if
+the list changes before you confirm.
 
 `kill_blocking_sessions` handles the opposite case: a session we are waiting on, which we
 may terminate so our operation can proceed.
