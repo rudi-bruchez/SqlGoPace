@@ -70,44 +70,68 @@ type superviseResult struct {
 // package's ten-minute timeout and burying the cause in a process-wide dump.
 const awaitTimeout = 5 * time.Second
 
-// observedClock is a ManualClock that reports every Now(), so a test can advance
-// it only once the goroutine under test has taken its timer baseline from it.
+// clockLag slows every read of an observedClock, so a test that moves the clock
+// too early fails every time instead of on scheduler luck.
+const clockLag = 10 * time.Millisecond
+
+// observedClock is a ManualClock that also serves as the context of the loop
+// under test, so a test can advance it only once the loop is done with a sample.
 // The sample channel does not order those two: its rendezvous returns as soon as
 // the sample is handed over, while supervise and waitForRelief read the clock
-// afterwards. An advance that lands first makes the baseline the advanced time,
-// so the deadline can never elapse and the goroutine blocks on the next sample
-// for good.
+// afterwards, once to start a timer and again to measure it. An advance that
+// lands before the first read means the deadline never elapses; one that lands
+// between the two fires the reaction on the first sample, and nobody takes the
+// next one. Both loops call Done() at the top of every turn, which is the first
+// point where neither read is still ahead.
 type observedClock struct {
 	*ManualClock
-	lateBaseline time.Duration // widens that window, so a test does not pass on scheduler luck
-	reads        chan struct{}
+	context.Context
+	turns chan struct{}
 }
 
 func newObservedClock() *observedClock {
-	return &observedClock{ManualClock: NewManualClock(testStart), reads: make(chan struct{}, 1)}
+	return &observedClock{ManualClock: NewManualClock(testStart), Context: context.Background(), turns: make(chan struct{}, 2)}
 }
 
 func (c *observedClock) Now() time.Time {
-	if c.lateBaseline > 0 {
-		time.Sleep(c.lateBaseline)
-	}
-	now := c.ManualClock.Now()
-	select {
-	case c.reads <- struct{}{}:
-	default: // only the first read is an ordering point; later ones need no room
-	}
-	return now
+	time.Sleep(clockLag)
+	return c.ManualClock.Now()
 }
 
-// awaitBaseline blocks until the goroutine under test has read the clock. Only
-// then may the test move it.
-func (c *observedClock) awaitBaseline(t *testing.T) {
-	t.Helper()
+func (c *observedClock) Since(t time.Time) time.Duration {
+	time.Sleep(clockLag)
+	return c.ManualClock.Since(t)
+}
+
+func (c *observedClock) Done() <-chan struct{} {
 	select {
-	case <-c.reads:
-	case <-time.After(awaitTimeout):
-		t.Fatal("the goroutine under test never read the clock")
+	case c.turns <- struct{}{}:
+	default: // only the first two turns are ordering points
 	}
+	return c.Context.Done()
+}
+
+// awaitFirstSample blocks until the loop under test has finished with its first
+// sample, that is until it starts its second turn. Only then may the test move
+// the clock, or change anything else the loop reads.
+func (c *observedClock) awaitFirstSample(t *testing.T) {
+	t.Helper()
+	for range 2 {
+		select {
+		case <-c.turns:
+		case <-time.After(awaitTimeout):
+			t.Fatal("the loop under test never finished with its first sample")
+		}
+	}
+}
+
+// loopContext is the context to run a loop under: the clock itself when it
+// observes the loop's turns.
+func loopContext(clk Clock) context.Context {
+	if c, ok := clk.(*observedClock); ok {
+		return c
+	}
+	return context.Background()
 }
 
 // sendSample hands a monitoring sample to the goroutine under test.
@@ -158,7 +182,7 @@ func awaitRelief(t *testing.T, out <-chan error) error {
 func runSupervise(clk Clock, caps Capabilities, samples chan Sample, done chan error) <-chan superviseResult {
 	out := make(chan superviseResult, 1)
 	go func() {
-		a, p, e := supervise(context.Background(), clk, caps, 60*time.Second, samples, done)
+		a, p, e := supervise(loopContext(clk), clk, caps, 60*time.Second, samples, done)
 		out <- superviseResult{a, p, e}
 	}()
 	return out
@@ -185,7 +209,7 @@ func TestSuperviseCancelOnSustainedBlocking(t *testing.T) {
 	out := runSupervise(clk, Capabilities{}, samples, done) // not resumable
 
 	sendSample(t, samples, Sample{BlockingOthers: true}) // starts the blocking timer
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(90 * time.Second)
 	sendSample(t, samples, Sample{BlockingOthers: true}) // 90s >= 60s, not resumable -> cancel
 
@@ -202,7 +226,7 @@ func TestSupervisePauseOnSustainedBlockingResumable(t *testing.T) {
 	out := runSupervise(clk, Capabilities{Resumable: true}, samples, done)
 
 	sendSample(t, samples, Sample{BlockingOthers: true})
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(90 * time.Second)
 	sendSample(t, samples, Sample{BlockingOthers: true}) // pressure + resumable -> pause
 
@@ -219,7 +243,7 @@ func TestSuperviseIgnoreBlockingHoldsLock(t *testing.T) {
 	out := runSupervise(clk, Capabilities{IgnoreBlocking: true}, samples, done)
 
 	sendSample(t, samples, Sample{BlockingOthers: true}) // starts the (suppressed) blocking timer
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(90 * time.Second)
 	sendSample(t, samples, Sample{BlockingOthers: true}) // well past timeout, but ignore_blocking -> no reaction
 	sendDone(t, done, nil)                               // the statement finishes on its own
@@ -238,7 +262,7 @@ func TestSuperviseMaxBlockCapYieldsThroughIgnored(t *testing.T) {
 	out := runSupervise(clk, Capabilities{IgnoreBlocking: true, MaxBlock: 5 * time.Minute}, samples, done)
 
 	sendSample(t, samples, Sample{Blocking: true}) // blocking only an ignored session (no BlockingOthers)
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(6 * time.Minute)
 	sendSample(t, samples, Sample{Blocking: true}) // 6m >= 5m cap -> yield even though it is ignored
 
@@ -255,7 +279,7 @@ func TestSuperviseMaxBlockCapNotReachedHoldsLock(t *testing.T) {
 	out := runSupervise(clk, Capabilities{IgnoreBlocking: true, MaxBlock: 30 * time.Minute}, samples, done)
 
 	sendSample(t, samples, Sample{Blocking: true})
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(5 * time.Minute)
 	sendSample(t, samples, Sample{Blocking: true}) // 5m < 30m cap -> still holding
 	sendDone(t, done, nil)                         // statement finishes on its own
@@ -851,7 +875,7 @@ func runRelief(clk Clock, drain time.Duration, samples chan Sample, sink Reactio
 
 func runReliefStop(clk Clock, drain time.Duration, samples chan Sample, sink ReactionSink, stop func() bool) <-chan error {
 	out := make(chan error, 1)
-	go func() { out <- waitForRelief(context.Background(), clk, drain, samples, sink, stop) }()
+	go func() { out <- waitForRelief(loopContext(clk), clk, drain, samples, sink, stop) }()
 	return out
 }
 
@@ -863,10 +887,12 @@ func TestWaitForReliefHonorsAStopWhilePaused(t *testing.T) {
 	samples := make(chan Sample)
 	var stopping atomic.Bool
 	var events []ReactionEvent
-	out := runReliefStop(NewManualClock(testStart), time.Hour, samples,
+	clk := newObservedClock()
+	out := runReliefStop(clk, time.Hour, samples,
 		func(ev ReactionEvent) { events = append(events, ev) }, stopping.Load)
 
 	sendSample(t, samples, Sample{LogOverCap: true}) // paused, no stop yet
+	clk.awaitFirstSample(t)
 	stopping.Store(true)
 	sendSample(t, samples, Sample{LogOverCap: true}) // still over cap: the stop must not wait for it
 	if err := awaitRelief(t, out); !errors.Is(err, ErrStopped) {
@@ -891,14 +917,11 @@ func TestWaitForReliefReturnsWhenClear(t *testing.T) {
 func TestWaitForReliefDrainTimeout(t *testing.T) {
 	samples := make(chan Sample)
 	clk := newObservedClock()
-	// Take the baseline late on purpose: the abort must fire because the advance
-	// below waits for it, not because the scheduler happened to get there first.
-	clk.lateBaseline = 50 * time.Millisecond
 	var events []ReactionEvent
 	out := runRelief(clk, 30*time.Minute, samples, func(ev ReactionEvent) { events = append(events, ev) })
 
 	sendSample(t, samples, Sample{LogOverCap: true, LogReuseWait: "LOG_BACKUP"}) // starts the drain timer
-	clk.awaitBaseline(t)
+	clk.awaitFirstSample(t)
 	clk.Advance(31 * time.Minute)
 	sendSample(t, samples, Sample{LogOverCap: true, LogReuseWait: "LOG_BACKUP"}) // 31m >= 30m -> abort
 
