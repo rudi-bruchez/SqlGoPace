@@ -16,13 +16,17 @@ SQLite history does not record either yet.
 
 ## [0.51.0] - 2026-12-31
 
+SqlGoPace no longer kills a session on its number alone. SQL Server reuses session ids, so a
+`KILL` decided a moment earlier could reach a connection that had nothing to do with the run.
+This matters if you arm `kill_blockers` or `kill_amplifying_maintenance`, or kill sessions from
+the `--tui` console. No configuration change.
+
 ### Fixed
 
 - The automatic kills (`kill_blocking_sessions`, `kill_amplifying_maintenance`) and the console's
-  blocker kill no longer `KILL` a bare SPID. They re-read the session's `login_time` and refuse
-  (`ErrKillDeclined`) when the id now belongs to another login, which could end a stranger's
-  transaction. `sys.dm_exec_sessions.login_time` is now read with every active-sessions poll.
-  No configuration change.
+  `x` re-read the session's `login_time` just before the `KILL`, and kill nothing if the id now
+  belongs to another session. They used to send the `KILL` on the bare SPID, which could roll back
+  an unrelated transaction.
 - The console's `x` confirmation keeps the session it was opened on. It used to read the list again
   at `y`, so a refresh in between could kill a session the operator had not selected.
 
