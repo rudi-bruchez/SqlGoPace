@@ -20,6 +20,7 @@ type victimFixture struct {
 	killer   *VictimKiller
 	clk      *ManualClock
 	killed   []int
+	logins   []string // login_time each KILL was asked to verify
 	events   []AmplifierKillEvent
 	narrated []AmplifierKillEvent
 	raw      []ReactionEvent // every sink event, including the warns
@@ -30,11 +31,12 @@ func newVictimFixture(t *testing.T, p AmplifierPolicy) *victimFixture {
 	t.Helper()
 	f := &victimFixture{clk: NewManualClock(time.Unix(1_800_000_000, 0))}
 	f.killer = NewVictimKiller(
-		func(_ context.Context, spid int) error {
+		func(_ context.Context, spid int, login string) error {
 			if f.killErr != nil {
 				return f.killErr
 			}
 			f.killed = append(f.killed, spid)
+			f.logins = append(f.logins, login)
 			return nil
 		},
 		func(_ context.Context, hex string, step int) (mssql.AgentJob, error) {
@@ -103,6 +105,34 @@ func TestVictimKillerKillsAfterDwell(t *testing.T) {
 	f.killer.consider(ctx, snap, 67, nil)
 	if len(f.killed) != 1 {
 		t.Errorf("killed = %v, want a single KILL per episode", f.killed)
+	}
+}
+
+// The KILL is issued on a SPID read from a snapshot, and SQL Server reuses session ids.
+// The killer must hand the snapshot's login_time to the kill so it can be re-checked, and
+// a SPID that reappears under another login_time is another session: it gets its own
+// episode rather than inheriting "already killed" from the one that left.
+func TestVictimKillerReusedSPIDIsANewSession(t *testing.T) {
+	f := newVictimFixture(t, defaultPolicy())
+	ctx := context.Background()
+	snap := amplifierSnapshot(16)
+	snap[1].LoginTime = "2026-12-31T14:00:00.000"
+
+	f.killer.consider(ctx, snap, 67, nil)
+	f.clk.Advance(61 * time.Second)
+	f.killer.consider(ctx, snap, 67, nil)
+	if len(f.logins) != 1 || f.logins[0] != "2026-12-31T14:00:00.000" {
+		t.Fatalf("KILL verified login_time %q, want the snapshot's", f.logins)
+	}
+
+	reused := amplifierSnapshot(16)
+	reused[1].LoginTime = "2026-12-31T14:01:30.000" // same SPID 79, a new connection
+	f.killer.consider(ctx, reused, 67, nil)
+	if len(f.killed) != 2 {
+		t.Fatalf("killed = %v, want a second KILL: SPID 79 is a different session now", f.killed)
+	}
+	if f.logins[1] != "2026-12-31T14:01:30.000" {
+		t.Errorf("second KILL verified login_time %q, want the new session's", f.logins[1])
 	}
 }
 
@@ -313,7 +343,7 @@ func TestVictimKillerFailedKillEmitsWarnOnce(t *testing.T) {
 	killErr := errors.New("permission denied")
 	var raw []ReactionEvent
 	k := NewVictimKiller(
-		func(context.Context, int) error { return killErr },
+		func(context.Context, int, string) error { return killErr },
 		func(context.Context, string, int) (mssql.AgentJob, error) { return mssql.AgentJob{}, nil },
 		nil,
 		clk,
@@ -424,7 +454,7 @@ func TestVictimKillerZeroValuePolicyDoesNotKillWithoutFanout(t *testing.T) {
 func TestVictimKillerDefaultsSelfProgramWhenEmpty(t *testing.T) {
 	var killed []int
 	k := NewVictimKiller(
-		func(_ context.Context, spid int) error { killed = append(killed, spid); return nil },
+		func(_ context.Context, spid int, _ string) error { killed = append(killed, spid); return nil },
 		nil,
 		nil,
 		NewManualClock(time.Unix(1_800_000_000, 0)),
@@ -472,7 +502,7 @@ func TestVictimKillerCallbacksRunUnlocked(t *testing.T) {
 	// but not invoked until consider() runs, well after k2 is set).
 	var k2 *VictimKiller
 	k2 = NewVictimKiller(
-		func(_ context.Context, spid int) error { return nil },
+		func(_ context.Context, spid int, _ string) error { return nil },
 		func(_ context.Context, hex string, step int) (mssql.AgentJob, error) {
 			return mssql.AgentJob{}, nil
 		},
@@ -542,7 +572,7 @@ func TestVictimKillerExcludesTheConnectionsOwnApplicationName(t *testing.T) {
 		t.Run(selfProgram, func(t *testing.T) {
 			var killed []int
 			k := NewVictimKiller(
-				func(_ context.Context, spid int) error { killed = append(killed, spid); return nil },
+				func(_ context.Context, spid int, _ string) error { killed = append(killed, spid); return nil },
 				nil, nil,
 				NewManualClock(time.Unix(1_800_000_000, 0)),
 				selfProgram,
@@ -581,7 +611,7 @@ func TestVictimKillerDisarmDoesNotBlockOnAKillInFlight(t *testing.T) {
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	killing, release := make(chan struct{}), make(chan struct{})
 	k := NewVictimKiller(
-		func(context.Context, int) error {
+		func(context.Context, int, string) error {
 			close(killing)
 			<-release
 			return nil
@@ -622,7 +652,7 @@ func TestVictimKillerBoundsAttributionAndReportsItsFailure(t *testing.T) {
 		events      []ReactionEvent
 	)
 	k := NewVictimKiller(
-		func(context.Context, int) error { return nil },
+		func(context.Context, int, string) error { return nil },
 		func(ctx context.Context, _ string, _ int) (mssql.AgentJob, error) {
 			dl, ok := ctx.Deadline()
 			hadDeadline = ok
@@ -727,7 +757,7 @@ func TestVictimKillerRecidivistDoesNotBuyAFreshDwell(t *testing.T) {
 	killed := make(chan int, 8)
 	clk := NewManualClock(time.Unix(0, 0))
 	k := NewVictimKiller(
-		func(_ context.Context, spid int) error { killed <- spid; return nil },
+		func(_ context.Context, spid int, _ string) error { killed <- spid; return nil },
 		nil, nil, clk, "SqlGoPace")
 	k.Arm(AmplifierPolicy{MinBlockedBehind: 1, After: 60 * time.Second})
 
@@ -983,7 +1013,7 @@ func TestVictimKillerDetachesTheKillFromThePumpContext(t *testing.T) {
 		killDeadline                 bool
 	)
 	k := NewVictimKiller(
-		func(kctx context.Context, _ int) error {
+		func(kctx context.Context, _ int, _ string) error {
 			cancel() // the DDL statement returns while the KILL is in flight
 			killErrDuring = kctx.Err()
 			_, killDeadline = kctx.Deadline()
@@ -1124,7 +1154,7 @@ func TestVictimKillerFailedKillReturnsTheBudget(t *testing.T) {
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	attempts := 0
 	k := NewVictimKiller(
-		func(context.Context, int) error {
+		func(context.Context, int, string) error {
 			attempts++
 			return errors.New("permission denied")
 		},
@@ -1164,7 +1194,7 @@ func TestVictimKillerTimedOutKillKeepsTheBudget(t *testing.T) {
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	attempts := 0
 	k := NewVictimKiller(
-		func(context.Context, int) error {
+		func(context.Context, int, string) error {
 			attempts++
 			// Wrapped, as a driver reports it: errors.Is must see through it.
 			return fmt.Errorf("kill: %w", context.DeadlineExceeded)

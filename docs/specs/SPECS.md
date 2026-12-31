@@ -637,8 +637,13 @@ server, the DDL keeps running on the SQL Server side. Therefore:
    needed a fallback. **Anything but a positive match declines** — including a probe that could
    not answer, because "cannot tell" is not permission — and a decline is not a failure: nothing
    is killed, the run keeps waiting for the statement, and the report says both. The same check
-   backs the console's `k` key (`killDDL`). The `KILL` used against a *blocker* is a different
-   action against a different session and is unchanged.
+   backs the console's `k` key (`killDDL`). The `KILL` used against another session (an
+   automatic `kill_blocking_sessions` or `kill_amplifying_maintenance` kill, or the console's
+   blocker kill) goes through the same check since 0.51.0, as `Conn.KillSession`: the
+   `login_time` read in the snapshot that chose the SPID must still match. Until 0.50.0 these
+   kills used the bare number, on the reasoning that the window between the snapshot and the
+   `KILL` was a few milliseconds; that holds for the automatic killers but not for the console,
+   where the operator confirms seconds later, and the cost of being wrong is the same in both.
 3. **Rollback tracking**: `KILL <DDL_SPID> WITH STATUSONLY` to estimate the **rollback %** and
    log/display it — otherwise the operator thinks it crashed. A 2nd `KILL` does nothing: we
    **monitor** the progress, we do not re-issue it.

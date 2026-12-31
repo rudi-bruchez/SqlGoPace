@@ -14,6 +14,16 @@ The version a run used, and the config file it loaded, are written into its `.lo
 sidecar since 0.47.0; earlier versions of this paragraph said so before it was true. The
 SQLite history does not record either yet.
 
+## [0.51.0] - 2026-12-31
+
+### Fixed
+
+- The automatic kills (`kill_blocking_sessions`, `kill_amplifying_maintenance`) and the console's
+  blocker kill no longer `KILL` a bare SPID. They re-read the session's `login_time` and refuse
+  (`ErrKillDeclined`) when the id now belongs to another login, which could end a stranger's
+  transaction. `sys.dm_exec_sessions.login_time` is now read with every active-sessions poll.
+  No configuration change.
+
 ## [0.50.0] - 2026-11-02
 
 The SQL Server driver moves to go-mssqldb 1.11.2, which renders server errors differently.

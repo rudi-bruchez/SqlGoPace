@@ -13,11 +13,16 @@ import (
 	"github.com/rudi-bruchez/SqlGoPace/internal/mssql"
 )
 
-// killRecorder captures the SPIDs a killer terminated.
-type killRecorder struct{ spids []int }
+// killRecorder captures the SPIDs a killer terminated, and the login_time each KILL was
+// asked to verify.
+type killRecorder struct {
+	spids  []int
+	logins []string
+}
 
-func (r *killRecorder) kill(_ context.Context, spid int) error {
+func (r *killRecorder) kill(_ context.Context, spid int, login string) error {
 	r.spids = append(r.spids, spid)
+	r.logins = append(r.logins, login)
 	return nil
 }
 
@@ -44,6 +49,36 @@ func killerFor(t *testing.T, rec *killRecorder, now *time.Time, rules []ddl.Kill
 	}
 	k.SetSource(staticKill{rules: compiled})
 	return k
+}
+
+// SQL Server reuses session ids. The KILL must carry the login_time read in the same
+// snapshot as the SPID, so it can refuse a session that took the id over, and a blocker
+// that reappears under the same SPID with another login_time starts a new episode instead
+// of being shielded by the "already killed" flag of the session that left.
+func TestBlockerKillerReusedSPIDIsANewSession(t *testing.T) {
+	rec := &killRecorder{}
+	now := time.Unix(0, 0)
+	k := killerFor(t, rec, &now, []ddl.KilledSession{killRuleFor("^SVC_RPT$", 60)})
+	snap := blockedSnapshot(100, 104, "SVC_RPT")
+	snap[1].LoginTime = "2026-12-31T14:00:00.000"
+
+	k.consider(context.Background(), snap, 100)
+	now = now.Add(2 * time.Minute)
+	k.consider(context.Background(), snap, 100)
+	if len(rec.logins) != 1 || rec.logins[0] != "2026-12-31T14:00:00.000" {
+		t.Fatalf("KILL verified login_time %q, want the snapshot's", rec.logins)
+	}
+
+	reused := blockedSnapshot(100, 104, "SVC_RPT")
+	reused[1].LoginTime = "2026-12-31T14:02:10.000"
+	now = now.Add(time.Second)
+	k.consider(context.Background(), reused, 100)
+	if len(rec.spids) != 2 {
+		t.Fatalf("kills = %v, want a second KILL: SPID 104 is a different session now", rec.spids)
+	}
+	if rec.logins[1] != "2026-12-31T14:02:10.000" {
+		t.Errorf("second KILL verified login_time %q, want the new session's", rec.logins[1])
+	}
 }
 
 func TestBlockerKillerKillsAfterDelay(t *testing.T) {
@@ -497,7 +532,7 @@ func TestBlockerKillerCapLiftsAfterTheWindow(t *testing.T) {
 
 func TestBlockerKillerFailedKillSpendsNoBudget(t *testing.T) {
 	attempts := 0
-	failing := func(_ context.Context, _ int) error {
+	failing := func(_ context.Context, _ int, _ string) error {
 		attempts++
 		return errors.New("permission denied")
 	}

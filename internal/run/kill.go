@@ -126,15 +126,16 @@ func (s *manifestKillSource) Current() []killRule {
 // armed in config, so no separate enabled flag is needed. All state is guarded by mu because
 // Blocking (pump goroutine) and SetSource (engine goroutine, between operations) both touch it.
 type BlockerKiller struct {
-	kill   func(context.Context, int) error
+	kill   func(context.Context, int, string) error
 	onKill func(KillEvent)
 	now    func() time.Time
 
-	mu      sync.Mutex
-	src     KillSource
-	sink    ReactionSink // per-operation run-report sink; nil between operations
-	rec     *recidivism  // blocking debt per matched rule, so a returning blocker keeps its dwell
-	current int          // SPID of the blocker in the current episode, 0 when unblocked
+	mu           sync.Mutex
+	src          KillSource
+	sink         ReactionSink // per-operation run-report sink; nil between operations
+	rec          *recidivism  // blocking debt per matched rule, so a returning blocker keeps its dwell
+	current      int          // SPID of the blocker in the current episode, 0 when unblocked
+	currentLogin string       // its login_time: the same SPID under another login is a new session
 	// lastPoll is the previous observation of the current episode, zero on its first poll.
 	// consider advances it on every poll that sees the blocker, whether or not a rule
 	// matched, so an interval where no rule matched is banked nowhere.
@@ -142,9 +143,9 @@ type BlockerKiller struct {
 	killed   bool // already issued KILL for the current episode
 }
 
-// NewBlockerKiller builds a killer. kill terminates a SPID (mssql.Conn.Kill on the monitoring
-// pool); onKill is notified after a successful kill (may be nil); now defaults to time.Now.
-func NewBlockerKiller(kill func(context.Context, int) error, onKill func(KillEvent), now func() time.Time) *BlockerKiller {
+// NewBlockerKiller builds a killer. kill terminates a SPID if its login_time still matches
+// the snapshot's (mssql.Conn.KillSession on the monitoring pool); onKill is notified after a successful kill (may be nil); now defaults to time.Now.
+func NewBlockerKiller(kill func(context.Context, int, string) error, onKill func(KillEvent), now func() time.Time) *BlockerKiller {
 	if now == nil {
 		now = time.Now
 	}
@@ -155,7 +156,7 @@ func NewBlockerKiller(kill func(context.Context, int) error, onKill func(KillEve
 // It deliberately does not touch the debt: debt is banked poll by poll while the blocker is
 // observed, so there is never an unflushed remainder to fold in here.
 func (k *BlockerKiller) resetEpisode() {
-	k.current, k.lastPoll, k.killed = 0, time.Time{}, false
+	k.current, k.currentLogin, k.lastPoll, k.killed = 0, "", time.Time{}, false
 }
 
 // sincePoll returns the time to bank for this poll: zero on an episode's first observation
@@ -239,8 +240,8 @@ func (k *BlockerKiller) considerLocked(ctx context.Context, sessions []mssql.Ses
 		return nil, ""
 	}
 	now := k.now()
-	if blocker.SPID != k.current {
-		k.current, k.lastPoll, k.killed = blocker.SPID, time.Time{}, false
+	if blocker.SPID != k.current || blocker.LoginTime != k.currentLogin {
+		k.current, k.currentLogin, k.lastPoll, k.killed = blocker.SPID, blocker.LoginTime, time.Time{}, false
 	}
 	for _, r := range k.src.Current() {
 		if !r.match.matches(blocker) {
@@ -268,7 +269,7 @@ func (k *BlockerKiller) considerLocked(ctx context.Context, sessions []mssql.Ses
 			}
 			return nil, ""
 		}
-		if err := k.kill(ctx, blocker.SPID); err == nil {
+		if err := k.kill(ctx, blocker.SPID, blocker.LoginTime); err == nil {
 			k.killed = true
 			k.rec.recordKill(r.key)
 			if k.onKill != nil {

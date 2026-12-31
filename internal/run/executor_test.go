@@ -727,7 +727,7 @@ func TestServerSamplerSuppressesPendingVictim(t *testing.T) {
 
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	killer := NewVictimKiller(
-		func(context.Context, int) error { return nil },
+		func(context.Context, int, string) error { return nil },
 		nil, nil, clk, mssql.AppNamePrefix,
 	)
 	killer.Arm(AmplifierPolicy{MinBlockedBehind: 1, After: 60 * time.Second})
@@ -752,7 +752,7 @@ func TestServerSamplerCountsVictimWhenKillFails(t *testing.T) {
 
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	killer := NewVictimKiller(
-		func(context.Context, int) error { return errors.New("permission denied") },
+		func(context.Context, int, string) error { return errors.New("permission denied") },
 		nil, nil, clk, mssql.AppNamePrefix,
 	)
 	killer.Arm(AmplifierPolicy{MinBlockedBehind: 1, After: 60 * time.Second})
@@ -795,7 +795,7 @@ func TestServerSamplerSuppressionDoesNotMaskAnotherBlockedSession(t *testing.T) 
 
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 	killer := NewVictimKiller(
-		func(context.Context, int) error { return nil },
+		func(context.Context, int, string) error { return nil },
 		nil, nil, clk, mssql.AppNamePrefix,
 	)
 	killer.Arm(AmplifierPolicy{MinBlockedBehind: 1, After: 60 * time.Second})
@@ -824,14 +824,14 @@ func TestSamplerMutualBlockIssuesExactlyOneKill(t *testing.T) {
 	clk := NewManualClock(time.Unix(1_800_000_000, 0))
 
 	victims := NewVictimKiller(
-		func(_ context.Context, spid int) error { killed = append(killed, spid); return nil },
+		func(_ context.Context, spid int, _ string) error { killed = append(killed, spid); return nil },
 		nil, nil, clk, mssql.AppNamePrefix,
 	)
 	victims.Arm(AmplifierPolicy{MinBlockedBehind: 1, After: 0})
 	sampler.SetVictimKiller(victims)
 
 	blockers := NewBlockerKiller(
-		func(_ context.Context, spid int) error { killed = append(killed, spid); return nil },
+		func(_ context.Context, spid int, _ string) error { killed = append(killed, spid); return nil },
 		nil, clk.Now)
 	blockers.SetSource(staticKill{rules: []killRule{{match: sessionRule{sessionID: 79}, after: 0}}})
 	sampler.SetKiller(blockers)

@@ -51,6 +51,7 @@ type AmplifierKillEvent struct {
 // that identity's bucket (see recidivism.accrueSince).
 type victimEpisode struct {
 	since      time.Time // when this victim first became kill-eligible
+	loginTime  string    // the session's login_time: a reused SPID is a different victim
 	killed     bool      // a KILL was issued successfully
 	killedAt   time.Time // when, for the grace window
 	killFailed bool      // the KILL errored: stop suppressing, fall back to yielding
@@ -79,7 +80,7 @@ func victimKey(v mssql.Session) string {
 // Arm/Disarm/SetSink run on the engine goroutine between manifests. Nothing that talks
 // to the server is done while holding it — see consider.
 type VictimKiller struct {
-	kill        func(context.Context, int) error
+	kill        func(context.Context, int, string) error
 	resolve     func(context.Context, string, int) (mssql.AgentJob, error)
 	onKill      func(AmplifierKillEvent) // presentation only (console + TUI); called unlocked, see consider
 	clk         Clock
@@ -104,7 +105,7 @@ type VictimKiller struct {
 // prefix because program_name carries the build version, which also excludes a
 // different SqlGoPace version running concurrently.
 func NewVictimKiller(
-	kill func(context.Context, int) error,
+	kill func(context.Context, int, string) error,
 	resolve func(context.Context, string, int) (mssql.AgentJob, error),
 	onKill func(AmplifierKillEvent),
 	clk Clock,
@@ -203,6 +204,7 @@ type killTarget struct {
 	ep      *victimEpisode
 	key     string // the offender identity this kill is charged to
 	spid    int
+	login   string // login_time from the snapshot, re-checked before the KILL
 	command string
 	kill    *AmplifierKillEvent
 }
@@ -257,7 +259,7 @@ func (k *VictimKiller) consider(ctx context.Context, sessions []mssql.Session, d
 	// mirrors runStatement's own fallback KILL on context.Background().
 	detached := context.WithoutCancel(ctx)
 	for _, t := range targets {
-		if err := k.killDetached(detached, t.spid); err != nil {
+		if err := k.killDetached(detached, t.spid, t.login); err != nil {
 			k.withdrawKill(t.ep, t.key, err)
 			// Reached only on the failure transition: killFailed is terminal for the
 			// episode, so the scan short-circuits before selecting this SPID again and
@@ -331,8 +333,8 @@ func (k *VictimKiller) considerLocked(sessions []mssql.Session, ddlSPID int, ign
 		}
 		seen[v.SPID] = true
 		ep, ok := k.episodes[v.SPID]
-		if !ok {
-			ep = &victimEpisode{since: now}
+		if !ok || ep.loginTime != v.LoginTime {
+			ep = &victimEpisode{since: now, loginTime: v.LoginTime}
 			k.episodes[v.SPID] = ep
 		}
 		// The gap is measured from the IDENTITY's last observation, not from this session's:
@@ -355,7 +357,7 @@ func (k *VictimKiller) considerLocked(sessions []mssql.Session, ddlSPID int, ign
 		// the reservation back when the KILL is skipped or fails.
 		k.rec.recordKill(key)
 		targets = append(targets, killTarget{
-			ep: ep, key: key, spid: v.SPID, command: v.Command,
+			ep: ep, key: key, spid: v.SPID, login: v.LoginTime, command: v.Command,
 			kill: killEvent(v, sessions, ep.since, k.rec.debt(key)),
 		})
 	}
@@ -391,10 +393,10 @@ const killTimeout = 30 * time.Second
 
 // killDetached issues one KILL on the detached context, bounded by killTimeout so a KILL
 // that does not come back cannot stall the pump.
-func (k *VictimKiller) killDetached(detached context.Context, spid int) error {
+func (k *VictimKiller) killDetached(detached context.Context, spid int, login string) error {
 	ctx, cancel := context.WithTimeout(detached, killTimeout)
 	defer cancel()
-	return k.kill(ctx, spid)
+	return k.kill(ctx, spid, login)
 }
 
 // abandonKill undoes the optimistic mark considerLocked set for a kill that was never

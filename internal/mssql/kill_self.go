@@ -25,7 +25,7 @@ func killSelfDecision(id SessionIdentity, err error, wantLogin string) (bool, st
 	case err != nil:
 		return false, fmt.Sprintf("the session could not be verified (%v)", err)
 	case wantLogin == "":
-		return false, "no login_time was recorded for the execution session, so it cannot be told from a reused session id"
+		return false, "no login_time was recorded for the session, so it cannot be told from a reused session id"
 	case !id.Exists:
 		return false, "the session no longer exists"
 	case id.LoginTime != wantLogin:
@@ -52,8 +52,18 @@ func (c *Conn) KillSelf(ctx context.Context) error {
 	if spid <= 0 {
 		return fmt.Errorf("%w: no execution session id is known", ErrKillDeclined)
 	}
+	return c.KillSession(ctx, spid, login)
+}
+
+// KillSession issues KILL against another session, and only if it is still the one that
+// was observed: loginTime is the login_time read in the same DMV snapshot as the SPID.
+// Between that snapshot and the KILL the session can disconnect and SQL Server can hand
+// its id to the next login, so the number alone would end a stranger's transaction. The
+// session's signature is re-read on the monitoring pool and compared first, with the same
+// decision KillSelf applies to our own session; a refusal wraps ErrKillDeclined.
+func (c *Conn) KillSession(ctx context.Context, spid int, loginTime string) error {
 	id, err := c.SessionIdentity(ctx, spid)
-	if ok, why := killSelfDecision(id, err, login); !ok {
+	if ok, why := killSelfDecision(id, err, loginTime); !ok {
 		return fmt.Errorf("%w for SPID %d: %s", ErrKillDeclined, spid, why)
 	}
 	return c.Kill(ctx, spid)

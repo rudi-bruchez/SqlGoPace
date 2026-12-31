@@ -531,7 +531,7 @@ func buildEngine(ctx context.Context, cfg *config.Config, matrix *ddl.Matrix, co
 				fwd.send(tui.KilledMsg{SPID: ev.SPID, Login: ev.Login}) // annotate the suspension-history entry
 			}
 		}
-		blockerKiller = run.NewBlockerKiller(conn.Kill, killed, nil)
+		blockerKiller = run.NewBlockerKiller(conn.KillSession, killed, nil)
 		sampler.SetKiller(blockerKiller)
 		killOpt = run.WithBlockerKiller(blockerKiller, cfg.KillBlockers.DefaultAfter())
 	}
@@ -560,7 +560,7 @@ func buildEngine(ctx context.Context, cfg *config.Config, matrix *ddl.Matrix, co
 		// mssql.AppNamePrefix constant: a DSN carrying `app name=...` changes what our
 		// own sessions report as program_name, and a stale constant would let one
 		// instance of a size-split campaign kill another's in-flight REBUILD.
-		victimKiller = run.NewVictimKiller(conn.Kill, conn.LookupAgentJob, amplifierKilled, run.System, conn.AppNamePrefix())
+		victimKiller = run.NewVictimKiller(conn.KillSession, conn.LookupAgentJob, amplifierKilled, run.System, conn.AppNamePrefix())
 		sampler.SetVictimKiller(victimKiller)
 		victimOpt = run.WithVictimKiller(victimKiller, policy)
 	}
@@ -1051,7 +1051,7 @@ func feedConsole(ctx context.Context, program *tui.Program, conn *mssql.Conn, bl
 		var blockers []tui.Blocker
 		for _, s := range blockersOf(sessions, conn.SPID()) {
 			blockers = append(blockers, tui.Blocker{
-				SPID: s.SPID, Login: s.Login, Host: s.Host, Program: s.Program,
+				SPID: s.SPID, LoginTime: s.LoginTime, Login: s.Login, Host: s.Host, Program: s.Program,
 				WaitType: s.WaitType, WaitMS: s.WaitMS, Query: s.ActiveQuery,
 				OpenTransactions: s.OpenTransactions,
 			})
@@ -1513,7 +1513,7 @@ func dispatchActions(ctx context.Context, program *tui.Program, conn *mssql.Conn
 					requestRefresh()
 				}
 			case tui.ActionKillBlocker:
-				if err := conn.Kill(ctx, a.SPID); err != nil {
+				if err := conn.KillSession(ctx, a.SPID, a.LoginTime); err != nil {
 					program.Send(tui.LogMsg{Line: fmt.Sprintf("kill SPID %d failed: %v", a.SPID, err)})
 				} else {
 					requestRefresh()

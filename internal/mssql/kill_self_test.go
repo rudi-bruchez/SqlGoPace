@@ -1,6 +1,7 @@
 package mssql
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -82,5 +83,31 @@ func TestKillSelfDecisionRefusesWithoutARecordedLoginTime(t *testing.T) {
 	}
 	if !strings.Contains(why, "login_time") {
 		t.Errorf("refusal = %q, want it to name the missing comparison", why)
+	}
+}
+
+// KillSession is what the blocker and victim killers call with a SPID and the login_time
+// read in the same snapshot. Between that snapshot and the KILL the session can leave and
+// SQL Server can give its id to the next login; the KILL must then not be issued.
+func TestKillSessionRefusesAReusedSPID(t *testing.T) {
+	pool, connector := newFakePool(t)
+	c := newFakeConn(t, pool)
+	const observed = "2026-12-31T14:00:00.000"
+
+	connector.orphan = &fakeSession{login: "2026-12-31T14:01:30.000", active: true}
+	err := c.KillSession(context.Background(), 104, observed)
+	if !errors.Is(err, ErrKillDeclined) {
+		t.Fatalf("KillSession() = %v, want ErrKillDeclined: SPID 104 now belongs to another login", err)
+	}
+	if got := connector.killsIssued(); len(got) != 0 {
+		t.Fatalf("KILLs issued = %v, want none", got)
+	}
+
+	connector.orphan = &fakeSession{login: observed, active: true}
+	if err := c.KillSession(context.Background(), 104, observed); err != nil {
+		t.Fatalf("KillSession() = %v, want nil: the session is the one observed", err)
+	}
+	if got := connector.killsIssued(); len(got) != 1 || got[0] != 104 {
+		t.Errorf("KILLs issued = %v, want [104]", got)
 	}
 }

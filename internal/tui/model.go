@@ -63,13 +63,16 @@ func (s Status) String() string {
 // The sessions actually blocking us are the roster (`b`), which is what feeds
 // kill_blocking_sessions.
 type Blocker struct {
-	SPID     int
-	Login    string
-	Host     string
-	Program  string
-	WaitType string
-	WaitMS   int64
-	Query    string
+	SPID int
+	// LoginTime is the session's login_time from the same snapshot. The kill re-checks it,
+	// because the operator confirms seconds later and the SPID may have been reused by then.
+	LoginTime string
+	Login     string
+	Host      string
+	Program   string
+	WaitType  string
+	WaitMS    int64
+	Query     string
 	// OpenTransactions is shown in the kill confirmation: killing a session with open
 	// transactions rolls them back, and the operator should see that before deciding.
 	OpenTransactions int
@@ -344,6 +347,8 @@ const (
 type Action struct {
 	Kind ActionKind
 	SPID int // set for ActionKillBlocker and ActionIgnoreBlocker
+	// LoginTime goes with SPID for ActionKillBlocker: the kill is refused if it changed.
+	LoginTime string
 
 	// Criterion and Value carry the match for ActionIgnoreBlocker:
 	// Criterion is "session_id" | "app_name" | "login_name" | "host_name"; Value is the
@@ -769,7 +774,7 @@ func (m Model) handleKillConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.String() == "y" {
-		m.emit(Action{Kind: ActionKillBlocker, SPID: m.blockers[m.cursor].SPID})
+		m.emit(Action{Kind: ActionKillBlocker, SPID: m.blockers[m.cursor].SPID, LoginTime: m.blockers[m.cursor].LoginTime})
 	}
 	m.mode = modeNormal
 	return m, nil

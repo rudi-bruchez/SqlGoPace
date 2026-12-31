@@ -248,6 +248,7 @@ func (c *Conn) CurrentDatabase(ctx context.Context) (string, error) {
 // Session is one active user request, as seen by the monitoring connection.
 type Session struct {
 	SPID             int
+	LoginTime        string // login_time (ISO 8601): tells this session from a later one reusing its SPID
 	Status           string
 	Command          string
 	Login            string
@@ -324,7 +325,7 @@ func FindSelfBlock(sessions []Session, ddlSPID int) SelfBlock {
 
 const activeSessionsSQL = `
 SELECT
-    r.session_id, r.status, r.command,
+    r.session_id, CONVERT(varchar(30), s.login_time, 126), r.status, r.command,
     s.login_name, s.host_name, s.program_name,
     DB_NAME(r.database_id), r.total_elapsed_time,
     r.wait_type, r.wait_time, r.blocking_session_id, r.open_transaction_count,
@@ -358,7 +359,7 @@ func (c *Conn) ActiveSessions(ctx context.Context) ([]Session, error) {
 			waitType, activeQuery, parentQuery sql.NullString
 		)
 		if err := rows.Scan(
-			&sn.SPID, &sn.Status, &sn.Command,
+			&sn.SPID, &sn.LoginTime, &sn.Status, &sn.Command,
 			&login, &host, &program, &db, &sn.ElapsedMS,
 			&waitType, &sn.WaitMS, &sn.BlockingSPID, &sn.OpenTransactions,
 			&activeQuery, &parentQuery,
